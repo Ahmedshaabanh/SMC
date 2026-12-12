@@ -28,10 +28,14 @@ def init():
     db = sqlite3.connect(DB)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS candles(symbol TEXT, ts TEXT, open REAL, high REAL, low REAL, close REAL, PRIMARY KEY(symbol,ts));
-    CREATE TABLE IF NOT EXISTS signals(ts TEXT, symbol TEXT, direction TEXT, tf TEXT, entry REAL, sl REAL, tp1 REAL, tp2 REAL, tp3 REAL, note TEXT);
+    CREATE TABLE IF NOT EXISTS signals(ts TEXT, symbol TEXT, direction TEXT, tf TEXT, entry REAL, sl REAL, tp1 REAL, tp2 REAL, tp3 REAL, note TEXT, strategy TEXT);
     CREATE TABLE IF NOT EXISTS scans(ts TEXT, symbol TEXT, status TEXT, note TEXT);
     CREATE TABLE IF NOT EXISTS credits(day TEXT PRIMARY KEY, used INTEGER);
     """)
+    try:
+        db.execute("ALTER TABLE signals ADD COLUMN strategy TEXT")
+    except Exception:
+        pass
     return db
 
 def credits_used(db):
@@ -171,24 +175,31 @@ def pa_long(df, h1, a):
     return c, lo - 0.1 * a
 
 def analyze(d):
+    """Run SMC and Price Action separately. Returns (list_of_signals, status)."""
     b4, b1 = bias(d["4h"]), bias(d["1h"])
-    if b4 == 0 or b4 != b1: return None, "no 4H/1H bias agreement"
-    sign, X = b4, (lambda x: x) if b4 == 1 else flip
+    if b4 == 0 or b4 != b1: return [], "no 4H/1H bias agreement"
+    sign = b4
+    X = (lambda x: x) if sign == 1 else flip
     a1 = atr(d["1h"])
+    found = {}
     for tf in ("30min", "15min"):
         a = atr(d[tf])
-        s = smc_long(X(d[tf]), a)
-        p = pa_long(X(d[tf]), X(d["1h"]), a)
-        ok = (s and p) if REQUIRE == "both" else (s or p)
-        if not ok: continue
-        entry = (s or p)[0]
-        stop = min(x[1] for x in (s, p) if x)
-        risk = entry - stop
-        if risk <= 0 or risk > MAX_RISK_ATR1H * a1: continue
-        tps = [entry + risk * m for m in TP_R]
-        return dict(dir="BUY" if sign == 1 else "SELL", tf=tf, entry=entry * sign, sl=stop * sign,
-                    tps=[t * sign for t in tps], note=f"SMC={'Y' if s else 'N'} PA={'Y' if p else 'N'}"), "signal"
-    return None, f"bias {'UP' if sign == 1 else 'DOWN'}, no setup"
+        s_ = smc_long(X(d[tf]), a)
+        p_ = pa_long(X(d[tf]), X(d["1h"]), a)
+        for name, res in (("SMC", s_), ("PA", p_)):
+            if not res or name in found: continue
+            entry, stop = res
+            risk = entry - stop
+            if risk <= 0 or risk > MAX_RISK_ATR1H * a1: continue
+            tps = [entry + risk * m for m in TP_R]
+            found[name] = dict(strategy=name, dir="BUY" if sign == 1 else "SELL", tf=tf,
+                               entry=entry * sign, sl=stop * sign, tps=[t * sign for t in tps])
+    out = list(found.values())
+    if len(out) == 2:
+        for o in out: o["note"] = "SMC+PA CONFLUENCE"
+    else:
+        for o in out: o["note"] = "single strategy"
+    return out, ("signal" if out else f"bias {'UP' if sign == 1 else 'DOWN'}, no setup")
 
 # ---------------- alerts + dashboard ----------------
 def telegram(text):
@@ -199,6 +210,9 @@ def telegram(text):
 def render(db):
     sig = db.execute("SELECT * FROM signals ORDER BY ts DESC LIMIT 50").fetchall()
     scn = db.execute("SELECT symbol, MAX(ts), status, note FROM scans GROUP BY symbol").fetchall()
+    st = db.execute("SELECT COALESCE(strategy,'-'), COUNT(*) FROM signals GROUP BY strategy").fetchall()
+    stats = "<h3>عدد الصفقات لكل استراتيجية</h3><table><tr><th>الاستراتيجية</th><th>العدد</th></tr>" + \
+            "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b in st) + "</table>"
     td = lambda r: "".join(f"<td>{x}</td>" for x in r)
     html = f"""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="300">
@@ -207,8 +221,8 @@ td,th{{border:1px solid #8884;padding:5px}}div{{overflow-x:auto}}</style>
 <h2>SMC + Price Action Scanner</h2><p>آخر تحديث: {NOW:%Y-%m-%d %H:%M} UTC | Credits اليوم: {credits_used(db)}/{DAILY_CREDIT_LIMIT}</p>
 <h3>حالة الأزواج</h3><div><table><tr><th>الزوج</th><th>آخر فحص</th><th>الحالة</th><th>ملاحظة</th></tr>
 {''.join('<tr>'+td(r)+'</tr>' for r in scn)}</table></div>
-<h3>آخر الصفقات</h3><div><table><tr><th>الوقت</th><th>الزوج</th><th>الاتجاه</th><th>فريم</th><th>دخول</th><th>SL</th><th>TP1</th><th>TP2</th><th>TP3</th><th>ملاحظة</th></tr>
-{''.join('<tr>'+td(r)+'</tr>' for r in sig)}</table></div></html>"""
+<h3>آخر الصفقات</h3><div><table><tr><th>الوقت</th><th>الزوج</th><th>الاتجاه</th><th>فريم</th><th>دخول</th><th>SL</th><th>TP1</th><th>TP2</th><th>TP3</th><th>ملاحظة</th><th>الاستراتيجية</th></tr>
+{''.join('<tr>'+td(r)+'</tr>' for r in sig)}</table></div>{stats}</html>"""
     open(PAGE, "w", encoding="utf-8").write(html)
 
 # ---------------- main ----------------
@@ -228,20 +242,25 @@ def main():
             d = load(db, sym)
             if len(d["4h"]) < 30:
                 log(db, sym, "warming-up", "not enough history"); continue
-            sig, status = analyze(d)
-            if not sig:
+            sigs, status = analyze(d)
+            if not sigs:
                 log(db, sym, "no-trade", status); continue
-            if db.execute("SELECT 1 FROM signals WHERE symbol=? AND direction=? AND ts>?", (
-                    sym, sig["dir"], (NOW - timedelta(hours=DEDUP_HOURS)).strftime("%Y-%m-%d %H:%M"))).fetchone():
-                log(db, sym, "duplicate", "already alerted"); continue
             dg = 3 if "JPY" in sym else 2 if "XAU" in sym else 5
-            e, s, (t1, t2, t3) = (round(x, dg) for x in (sig["entry"], sig["sl"], [0])[:2]) if False else (
-                round(sig["entry"], dg), round(sig["sl"], dg), [round(t, dg) for t in sig["tps"]])
-            db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?,?,?)", (
-                NOW.strftime("%Y-%m-%d %H:%M"), sym, sig["dir"], sig["tf"], e, s, t1, t2, t3, sig["note"]))
-            log(db, sym, "SIGNAL", sig["dir"])
-            telegram(f"🔔 {sym} — {sig['dir']} LIMIT ({sig['tf']})\nدخول: {e}\nوقف الخسارة: {s}\n"
-                     f"TP1 (1:3): {t1}\nTP2 (1:4.5): {t2}\nTP3 (1:6): {t3}\n{sig['note']}")
+            sent = 0
+            for sig in sigs:
+                if db.execute("SELECT 1 FROM signals WHERE symbol=? AND direction=? AND strategy=? AND ts>?", (
+                        sym, sig["dir"], sig["strategy"],
+                        (NOW - timedelta(hours=DEDUP_HOURS)).strftime("%Y-%m-%d %H:%M"))).fetchone():
+                    continue
+                e, s_, (t1, t2, t3) = round(sig["entry"], dg), round(sig["sl"], dg), [round(t, dg) for t in sig["tps"]]
+                db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
+                    NOW.strftime("%Y-%m-%d %H:%M"), sym, sig["dir"], sig["tf"], e, s_, t1, t2, t3,
+                    sig["note"], sig["strategy"]))
+                name = "SMC" if sig["strategy"] == "SMC" else "Pure Price Action"
+                telegram(f"🔔 [{name}] {sym} — {sig['dir']} LIMIT ({sig['tf']})\nدخول: {e}\nوقف الخسارة: {s_}\n"
+                         f"TP1 (1:3): {t1}\nTP2 (1:4.5): {t2}\nTP3 (1:6): {t3}\n{sig['note']}")
+                sent += 1
+            log(db, sym, "SIGNAL" if sent else "duplicate", f"{sent} sent")
         except Exception as ex:
             log(db, sym, "error", str(ex)[:200])
     render(db)
