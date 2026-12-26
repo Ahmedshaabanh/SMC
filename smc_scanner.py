@@ -10,11 +10,12 @@ import pandas as pd
 from datetime import datetime, timedelta, timezone
 
 # ---------------- settings ----------------
-SYMBOLS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "GBP/JPY"]  # 5 symbols = ~480 credits/day (limit 800)
+SYMBOLS = ["EUR/USD", "GBP/USD", "USD/JPY", "GBP/JPY"]  # XAU/USD paused: -0.83R/trade, negative in both halves of the backtest
 DAILY_CREDIT_LIMIT = 780
 REQUIRE = "both"            # "both" = SMC + PriceAction must agree | "either"
 TP_R = (3.0, 4.5, 6.0)      # 3 targets, first one = 1:3 minimum
-MAX_RISK_ATR1H = 1.5        # skip trades whose stop is too wide
+MAX_RISK_ATR1H = 1.0        # skip trades whose stop is too wide (backtest: >1.2 ATR = bad)
+MIN_RISK_ATR1H = 0.25       # skip trades whose stop is tiny (noise-level stops lose)
 NEWS_BEFORE, NEWS_AFTER = 60, 30   # minutes
 DEDUP_HOURS = 4
 DB, PAGE = "trading.db", "docs/index.html"
@@ -44,6 +45,11 @@ def init():
       status TEXT, fill_ts TEXT, last_ts TEXT, close_ts TEXT, remaining REAL, realized_r REAL, stage INTEGER,
       bars INTEGER, float_r REAL, last_price REAL, r_total REAL, pnl_usd REAL, result TEXT);
     """)
+    # one-time cleanup: the data provider also sends fake quiet weekend candles that distort ATR/structure
+    db.execute("""DELETE FROM candles WHERE strftime('%w',ts)='6'
+        OR (strftime('%w',ts)='5' AND CAST(strftime('%H',ts) AS INTEGER)>=22)
+        OR (strftime('%w',ts)='0' AND CAST(strftime('%H',ts) AS INTEGER)<22)""")
+    db.commit()
     try:
         db.execute("ALTER TABLE signals ADD COLUMN strategy TEXT")
     except Exception:
@@ -77,7 +83,8 @@ def fetch_new(db, sym):
         raise RuntimeError(j.get("message", "bad response"))
     limit = NOW.replace(tzinfo=None) - timedelta(minutes=15)
     rows = [(sym, v["datetime"], float(v["open"]), float(v["high"]), float(v["low"]), float(v["close"]))
-            for v in j["values"] if datetime.fromisoformat(v["datetime"]) <= limit]  # closed candles only
+            for v in j["values"] if datetime.fromisoformat(v["datetime"]) <= limit
+            and not closed_at(datetime.fromisoformat(v["datetime"]))]  # closed candles, market hours only
     db.executemany("INSERT OR REPLACE INTO candles VALUES(?,?,?,?,?,?)", rows)
     db.commit()
 
@@ -117,9 +124,12 @@ def news_block(sym, events):
                 return f'{e["country"]} {e["title"]} @ {t:%H:%M} UTC'
     return None
 
-def market_closed():
-    wd, h = NOW.weekday(), NOW.hour
+def closed_at(dt):
+    wd, h = dt.weekday(), dt.hour
     return wd == 5 or (wd == 4 and h >= 22) or (wd == 6 and h < 22)
+
+def market_closed():
+    return closed_at(NOW)
 
 # ---------------- strategy helpers ----------------
 def atr(df, n=14):
@@ -202,7 +212,7 @@ def analyze(d):
             if not res or name in found: continue
             entry, stop = res
             risk = entry - stop
-            if risk <= 0 or risk > MAX_RISK_ATR1H * a1: continue
+            if risk < MIN_RISK_ATR1H * a1 or risk > MAX_RISK_ATR1H * a1: continue
             tps = [entry + risk * m for m in TP_R]
             found[name] = dict(strategy=name, dir="BUY" if sign == 1 else "SELL", tf=tf,
                                entry=entry * sign, sl=stop * sign, tps=[t * sign for t in tps])
@@ -233,6 +243,20 @@ def apply_deposits(db):
         db.execute("INSERT INTO deposits VALUES(?,?,?)", (p[0], amt, NOW.strftime("%Y-%m-%d %H:%M")))
         db.execute("UPDATE account SET balance=balance+?, initial=initial+? WHERE id=1", (amt, amt))
         telegram(f"💰 إيداع تجريبي {amt}$ — الرصيد الجديد: {round(account(db), 2)}$")
+    db.commit()
+
+def retire_symbols(db):
+    """Trades on symbols that are no longer scanned (e.g. paused XAU/USD) can't be updated: close them at the last price."""
+    cur = db.cursor(); cur.row_factory = sqlite3.Row
+    for row in cur.execute("SELECT * FROM trades WHERE status IN ('pending','open')").fetchall():
+        t = dict(row)
+        if t["symbol"] in SYMBOLS: continue
+        if t["status"] == "pending":
+            _cancel(db, t, "الزوج اتوقف"); continue
+        s = 1 if t["direction"] == "BUY" else -1
+        px = t.get("last_price") or t["entry"]
+        t["realized_r"] += t["remaining"] * (px - t["entry"]) * s / abs(t["entry"] - t["sl0"])
+        _finish(db, t, "اتقفلت عند إيقاف الزوج")
     db.commit()
 
 def open_paper(db, sym, sig, dg):
@@ -403,6 +427,7 @@ def render(db):
 def main():
     db = init()
     apply_deposits(db)
+    retire_symbols(db)
     if market_closed():
         log(db, "ALL", "closed", "weekend - no credits used"); render(db); return
     events = get_events()
